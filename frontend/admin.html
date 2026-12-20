@@ -443,6 +443,154 @@ function drawMap(){
   setTimeout(() => map.invalidateSize(), 100);
 }
 document.addEventListener('click', e => { const a = e.target.closest('[data-open]'); if(a){ e.preventDefault(); openDetail(a.dataset.open); } });
+// ---- analytics by district (names come from PDOK, the Dutch address register; OpenStreetMap is the fallback)
+document.head.insertAdjacentHTML('beforeend', `<style>
+.lg{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin:8px 0}
+.lg i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
+.drow{display:grid;grid-template-columns:minmax(90px,34%) 1fr 34px;gap:10px;align-items:center;width:100%;padding:7px 4px;border:0;border-radius:8px;background:none;text-align:left;color:var(--ink);cursor:pointer;font-size:14px}
+.drow:hover,.drow:focus-visible,.drow.sel{background:var(--bg)}
+.drow.sel{font-weight:700}
+.drow.dim .dbar{opacity:.35}
+.drow span:first-child{overflow-wrap:anywhere}
+.drow b{text-align:right}
+.dbar{display:flex;gap:2px;height:16px}
+.dbar i{display:block;min-width:3px}
+.dbar i:last-child{border-radius:0 4px 4px 0}
+.cols{display:flex;gap:2px;height:170px;margin-top:22px;border-bottom:1px solid #D8CFC6}
+.col{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;font-size:12px;color:var(--ink)}
+.col:hover{background:var(--bg)}
+.col i{display:block;width:100%;max-width:24px;background:var(--muted);border-radius:4px 4px 0 0}
+.xl{display:flex;gap:2px;font-size:11px;color:var(--muted);margin-top:4px}
+.xl span{flex:1;min-width:0;display:flex;justify-content:center;white-space:nowrap}
+#tip{position:fixed;z-index:1100;pointer-events:none;background:var(--ink);color:#fff;font-size:13px;border-radius:10px;padding:8px 10px;white-space:pre-line;max-width:240px}
+</style>`);
+$('#tabs [data-tab=map]').insertAdjacentHTML('beforebegin', '<button data-tab="analytics">Аналитика</button>');
+$('[data-view=map]').insertAdjacentHTML('beforebegin', `<div data-view="analytics" class="hidden">
+<div class="filters">
+<select id="aPeriod" aria-label="Период">
+<option value="7">7 дней</option>
+<option value="30" selected>30 дней</option>
+<option value="90">90 дней</option>
+<option value="0">За всё время</option>
+</select>
+<select id="aDistrict" aria-label="Район"></select>
+</div>
+<div class="muted" id="aNote" style="margin-top:8px"></div>
+<div class="grid" id="aStats" style="margin-top:12px"></div>
+<div class="card"><b>Активность по районам</b><div class="muted">Сколько заявок пришло из каждого района. Нажмите на район, чтобы увидеть только его.</div><div class="lg" id="aLegend"></div><div id="aBars"></div></div>
+<div class="card"><b id="aTrendT"></b><div id="aTrend"></div></div>
+<div class="card"><div class="row"><b>Районы в цифрах</b><button class="btn ghost small" id="csvDist" style="margin-left:auto">Скачать для Excel</button></div><div class="tblwrap"><table id="aTable"></table></div></div>
+</div>`);
+const DKEY = 'sm-districts-1', SEG = [['done','Убрано','#2F9E64'],['work','В работе','#2E7FD9'],['fresh','Новые','#FF6A1A']];
+let dCache = {}, dBusy = false, dFailed = {};
+try{ dCache = JSON.parse(localStorage.getItem(DKEY)) || {}; }catch(e){}
+const dKey = o => Number(o.lat).toFixed(4)+','+Number(o.lng).toFixed(4);
+const hasPos = o => o.lat!=null && o.lng!=null;
+const getJson = async u => { const r = await fetch(u, {signal:AbortSignal.timeout(9000)}); if(!r.ok) throw new Error(r.status); return r.json(); };
+async function findDistrict(k){
+const [lat,lng] = k.split(',');
+try{
+const d = ((await getJson('https://api.pdok.nl/bzk/locatieserver/search/v3_1/reverse?lat='+lat+'&lon='+lng+'&rows=1&type=adres&distance=1000&fl=wijknaam,buurtnaam,woonplaatsnaam')).response.docs||[])[0];
+if(d && (d.wijknaam||d.buurtnaam||d.woonplaatsnaam)) return {d:d.wijknaam||d.buurtnaam||d.woonplaatsnaam, c:d.woonplaatsnaam||''};
+}catch(e){}
+await new Promise(r => setTimeout(r, 1100));
+const a = (await getJson('https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=16&lat='+lat+'&lon='+lng)).address || {};
+const c = a.city||a.town||a.village||a.municipality||'';
+return {d:a.suburb||a.quarter||a.neighbourhood||a.city_district||c||'Район не определён', c};
+}
+async function loadDistricts(){
+if(dBusy) return;
+dBusy = true;
+const todo = [...new Set(reports.filter(hasPos).map(dKey))].filter(k => !dCache[k] && !dFailed[k]);
+let n = 0;
+for(const k of todo){
+try{ dCache[k] = await findDistrict(k); }catch(e){ dFailed[k] = 1; }
+if(++n % 10 === 0) renderAnalytics();
+}
+dBusy = false;
+if(n){ try{ localStorage.setItem(DKEY, JSON.stringify(dCache)); }catch(e){} }
+renderAnalytics();
+}
+function districtOf(o){
+if(!hasPos(o)) return 'Без координат';
+const x = dCache[dKey(o)];
+return x ? x.d + (x.c && x.c!==x.d ? ', '+x.c : '') : (dFailed[dKey(o)] ? 'Район не определён' : 'Определяется…');
+}
+const isReal = d => !['Без координат','Район не определён','Определяется…'].includes(d);
+const isDone = o => o.status==='awaiting_confirmation' || o.status==='confirmed';
+const median = a => { if(!a.length) return null; a = [...a].sort((x,y)=>x-y); const m = a.length>>1; return a.length%2 ? a[m] : (a[m-1]+a[m])/2; };
+const dur = ms => ms==null ? '—' : ms<3600000 ? Math.max(1,Math.round(ms/60000))+' мин' : ms<172800000 ? Math.round(ms/3600000)+' ч' : Math.round(ms/86400000)+' дн';
+const cleanMs = l => median(l.filter(o => isDone(o) && o.completed_at>o.created_at).map(o => o.completed_at-o.created_at));
+const pct = (a,b) => b ? Math.round(a/b*100)+'%' : '—';
+function districtRows(days){
+const by = {}, get = d => by[d] ||= {d, list:[], done:0, work:0, fresh:0, prev:0, last:0};
+reports.forEach(o => {
+if(inPeriod(o,days)){
+const r = get(districtOf(o)); r.list.push(o);
+r[isDone(o) ? 'done' : o.status==='in_progress' ? 'work' : 'fresh']++;
+r.last = Math.max(r.last, o.created_at||0);
+} else if(days && inPeriod(o,days*2)) get(districtOf(o)).prev++;
+});
+return Object.values(by).map(r => ({...r, n:r.list.length, time:cleanMs(r.list)})).sort((a,b) => b.n-a.n || b.prev-a.prev || a.d.localeCompare(b.d));
+}
+function buckets(list, days){
+const day = 86400000, now = new Date(), out = [], f = (d,o) => d.toLocaleDateString('ru-RU',o);
+const first = days ? 0 : Math.min(Date.now(), ...list.map(o => o.created_at).filter(Boolean));
+const span = days || Math.ceil((Date.now()-first)/day)+1;
+if(span > 120){
+for(let d = new Date(new Date(first).getFullYear(), new Date(first).getMonth(), 1); d <= now; d = new Date(d.getFullYear(), d.getMonth()+1, 1))
+out.push({a:+d, b:+new Date(d.getFullYear(), d.getMonth()+1, 1), x:f(d,{month:'short'}), t:f(d,{month:'long',year:'numeric'})});
+} else {
+const step = span > 31 ? 7 : 1, cnt = Math.ceil(span/step);
+for(let i = cnt-1; i >= 0; i--){
+const at = k => new Date(now.getFullYear(), now.getMonth(), now.getDate()+1-k*step), a = at(i+1), b = at(i), o = {day:'2-digit',month:'2-digit'};
+out.push({a:+a, b:+b, x:f(a,o), t: step===1 ? f(a,{day:'numeric',month:'long'}) : f(a,o)+' – '+f(new Date(b-1),o)});
+}
+}
+out.forEach(k => k.n = list.filter(o => o.created_at>=k.a && o.created_at<k.b).length);
+return out;
+}
+function renderAnalytics(){
+if($('[data-view=analytics]').classList.contains('hidden')) return;
+const days = Number($('#aPeriod').value), rows = districtRows(days), cur = rows.filter(r => r.n);
+const was = $('#aDistrict').value, names = [...new Set(rows.map(r => r.d).concat(was||[]))];
+$('#aDistrict').innerHTML = '<option value="">Все районы</option>'+names.map(d => '<option value="'+esc(d)+'">'+esc(d)+'</option>').join('');
+$('#aDistrict').value = was;
+const list = reports.filter(o => inPeriod(o,days) && (!was || districtOf(o)===was)), done = list.filter(isDone).length;
+const real = cur.filter(r => isReal(r.d));
+$('#aNote').textContent = dBusy ? 'Определяю названия районов…' : '';
+$('#aStats').innerHTML = [['Заявок',list.length],['Убрано',pct(done,list.length)],['Обычно убирают за',dur(cleanMs(list))],['Районов с заявками',real.length]]
+.map(([t,v]) => '<div class="stat"><b>'+v+'</b><span>'+t+'</span></div>').join('');
+$('#aLegend').innerHTML = SEG.map(([,t,c]) => '<span><i style="background:'+c+'"></i>'+t+'</span>').join('');
+const max = Math.max(1, ...cur.map(r => r.n));
+$('#aBars').innerHTML = cur.length ? cur.slice(0,12).map(r => '<button class="drow'+(was ? (r.d===was?' sel':' dim') : '')+'" data-d="'+esc(r.d)+'" data-tip="'+esc(r.d+'\nЗаявок: '+r.n+'\n'+SEG.map(([k,t]) => t+': '+r[k]).join('\n'))+'"><span>'+esc(r.d)+'</span><span class="dbar">'+
+SEG.filter(([k]) => r[k]).map(([k,,c]) => '<i style="background:'+c+';width:'+(r[k]/max*100)+'%"></i>').join('')+'</span><b>'+r.n+'</b></button>').join('')+
+(cur.length>12 ? '<div class="muted">Показаны 12 самых активных, остальные в таблице ниже.</div>' : '') : '<div class="muted">За этот период заявок нет.</div>';
+$('#aBars').querySelectorAll('.drow').forEach(b => b.onclick = () => { $('#aDistrict').value = b.dataset.d===was ? '' : b.dataset.d; renderAnalytics(); });
+$('#aTrendT').textContent = 'Заявки по времени: '+(was || 'все районы');
+const bs = buckets(list, days), top = Math.max(1, ...bs.map(b => b.n)), every = Math.ceil(bs.length/6), peak = bs.findIndex(b => b.n===top);
+$('#aTrend').innerHTML = '<div class="cols">'+bs.map((b,i) => '<div class="col" data-tip="'+esc(b.t+'\nЗаявок: '+b.n)+'">'+(i===peak?b.n:'')+'<i style="height:'+(b.n/top*88)+'%"></i></div>').join('')+'</div>'+
+'<div class="xl">'+bs.map((b,i) => '<span>'+(i%every===0?esc(b.x):'')+'</span>').join('')+'</div>';
+$('#aTable').innerHTML = '<tr><th>Район</th><th>Заявок</th>'+(days?'<th>Было до этого</th>':'')+'<th>Новые</th><th>В работе</th><th>Убрано</th><th>% убрано</th><th>Обычно убирают за</th><th>Последняя заявка</th></tr>'+
+(rows.map(r => '<tr><td><b>'+esc(r.d)+'</b></td><td>'+r.n+'</td>'+(days?'<td>'+r.prev+'</td>':'')+'<td>'+r.fresh+'</td><td>'+r.work+'</td><td>'+r.done+'</td><td>'+pct(r.done,r.n)+'</td><td>'+dur(r.time)+'</td><td>'+fmt(r.last)+'</td></tr>').join('') || '<tr><td colspan="9" class="muted">Пока нет данных.</td></tr>');
+}
+$('#aPeriod').oninput = $('#aDistrict').oninput = renderAnalytics;
+$('#csvDist').onclick = () => {
+const days = Number($('#aPeriod').value);
+csv([['Район','Заявок','Было до этого','Новые','В работе','Убрано','% убрано','Обычно убирают за']].concat(districtRows(days).map(r => [r.d,r.n,days?r.prev:'',r.fresh,r.work,r.done,pct(r.done,r.n),dur(r.time)])), 'schoonmelder-rayony.csv');
+};
+const tip = document.createElement('div'); tip.id = 'tip'; tip.className = 'hidden'; document.body.appendChild(tip);
+['pointermove','pointerdown'].forEach(ev => document.addEventListener(ev, e => {
+const t = e.target.closest && e.target.closest('[data-tip]');
+tip.classList.toggle('hidden', !t); if(!t) return;
+tip.textContent = t.dataset.tip;
+tip.style.left = Math.max(8, Math.min(e.clientX+12, innerWidth-tip.offsetWidth-8))+'px';
+tip.style.top = Math.max(8, e.clientY-tip.offsetHeight-12)+'px';
+}));
+function openAnalytics(){ if(!$('[data-view=analytics]').classList.contains('hidden')){ renderAnalytics(); loadDistricts(); } }
+$('[data-tab=analytics]').addEventListener('click', () => setTimeout(openAnalytics));
+const renderBase = renderAll;
+renderAll = () => { renderBase(); openAnalytics(); };
 
 // ---- tabs
 document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
